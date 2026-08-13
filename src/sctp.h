@@ -22,114 +22,6 @@ typedef enum DataChannelPpid {
 
 } DataChannelPpid;
 
-#if !CONFIG_USE_USRSCTP
-
-typedef struct SctpChunkParam {
-  uint16_t type;
-  uint16_t length;
-  uint8_t value[0];
-
-} SctpChunkParam;
-
-typedef enum SctpParamType {
-
-  SCTP_PARAM_STATE_COOKIE = 7,
-
-} SctpParamType;
-
-typedef enum SctpHeaderType {
-
-  SCTP_DATA = 0,
-  SCTP_INIT = 1,
-  SCTP_INIT_ACK = 2,
-  SCTP_SACK = 3,
-  SCTP_HEARTBEAT = 4,
-  SCTP_HEARTBEAT_ACK = 5,
-  SCTP_ABORT = 6,
-  SCTP_SHUTDOWN = 7,
-  SCTP_SHUTDOWN_ACK = 8,
-  SCTP_ERROR = 9,
-  SCTP_COOKIE_ECHO = 10,
-  SCTP_COOKIE_ACK = 11,
-  SCTP_ECNE = 12,
-  SCTP_CWR = 13,
-  SCTP_SHUTDOWN_COMPLETE = 14,
-  SCTP_AUTH = 15,
-  SCTP_ASCONF_ACK = 128,
-  SCTP_ASCONF = 130,
-  SCTP_FORWARD_TSN = 192
-
-} SctpHeaderType;
-
-typedef struct SctpChunkCommon {
-  uint8_t type;
-  uint8_t flags;
-  uint16_t length;
-
-} SctpChunkCommon;
-
-typedef struct SctpForwardTsnChunk {
-  SctpChunkCommon common;
-  uint32_t new_cumulative_tsn;
-  uint16_t stream_number;
-  uint16_t stream_sequence_number;
-
-} SctpForwardTsnChunk;
-
-typedef struct SctpHeader {
-  uint16_t source_port;
-  uint16_t destination_port;
-  uint32_t verification_tag;
-  uint32_t checksum;
-
-} SctpHeader;
-
-typedef struct SctpPacket {
-  SctpHeader header;
-  uint8_t chunks[0];
-
-} SctpPacket;
-
-typedef struct SctpSackChunk {
-  SctpChunkCommon common;
-  uint32_t cumulative_tsn_ack;
-  uint32_t a_rwnd;
-  uint16_t number_of_gap_ack_blocks;
-  uint16_t number_of_dup_tsns;
-  uint8_t blocks[0];
-
-} SctpSackChunk;
-
-typedef struct SctpDataChunk {
-  uint8_t type;
-  uint8_t iube;
-  uint16_t length;
-  uint32_t tsn;
-  uint16_t sid;
-  uint16_t sqn;
-  uint32_t ppid;
-  uint8_t data[0];
-
-} SctpDataChunk;
-
-typedef struct SctpInitChunk {
-  SctpChunkCommon common;
-  uint32_t initiate_tag;
-  uint32_t a_rwnd;
-  uint16_t number_of_outbound_streams;
-  uint16_t number_of_inbound_streams;
-  uint32_t initial_tsn;
-  SctpChunkParam param[0];
-
-} SctpInitChunk;
-
-typedef struct SctpCookieEchoChunk {
-  SctpChunkCommon common;
-  uint8_t cookie[0];
-} SctpCookieEchoChunk;
-
-#endif
-
 typedef enum SctpDataPpid {
 
   PPID_CONTROL = 50,
@@ -148,7 +40,7 @@ typedef struct {
 } SctpStreamEntry;
 
 typedef struct Sctp {
-  struct socket* sock;
+  void* sock;
 
   int local_port;
   int remote_port;
