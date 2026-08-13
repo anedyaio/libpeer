@@ -37,6 +37,15 @@ void ice_candidate_create(IceCandidate* candidate, int foundation, IceCandidateT
   memcpy(&candidate->addr, addr, sizeof(Address));
   candidate->type = type;
 
+  /* raddr was never initialised here, yet ice_candidate_to_description() emits
+   * "raddr %s rport %d" for srflx and relay candidates. Candidate slots are
+   * reused across sessions (agent_clear_candidates only resets the count), so
+   * the answer advertised whatever a previous session left behind. Zero it to
+   * a well-formed 0.0.0.0:0, which is what a device that does not track its
+   * base address should report. */
+  memset(&candidate->raddr, 0, sizeof(candidate->raddr));
+  candidate->raddr.family = AF_INET;
+
   snprintf(candidate->foundation, sizeof(candidate->foundation), "%d", foundation);
   // 1: RTP, 2: RTCP
   candidate->component = 1;
@@ -62,6 +71,7 @@ void ice_candidate_to_description(IceCandidate* candidate, char* description, in
       break;
     case ICE_CANDIDATE_TYPE_RELAY:
       snprintf(typ_raddr, sizeof(typ_raddr), "relay raddr %s rport %d", addr_string, candidate->raddr.port);
+      break;
     default:
       break;
   }
@@ -81,7 +91,15 @@ int ice_candidate_from_description(IceCandidate* candidate, char* description, c
   char* candidate_start = description;
   uint32_t port;
   char type[16];
-  char addrstring[ADDRSTRLEN];
+  /* Not ADDRSTRLEN (16, sized only for a dotted-decimal IPv4 string) —
+   * Chrome/Firefox obfuscate host candidates behind an mDNS hostname by
+   * default ("<uuid>.local", ~42 chars; see the strstr(addrstring, "local")
+   * + mdns_resolve_addr() handling below, which already existed for exactly
+   * this case). A field width shorter than the actual token doesn't just
+   * truncate what's stored — sscanf's read cursor stops mid-token, so every
+   * subsequent %-conversion in this call desyncs and the whole line fails
+   * to parse, not just the address. */
+  char addrstring[64];
 
   if (strncmp("a=", candidate_start, strlen("a=")) == 0) {
     candidate_start += strlen("a=");
@@ -90,7 +108,13 @@ int ice_candidate_from_description(IceCandidate* candidate, char* description, c
 
   // a=candidate:448736988 1 udp 2122260223 172.17.0.1 49250 typ host generation 0 network-id 1 network-cost 50
   // a=candidate:udpcandidate 1 udp 120 192.168.1.102 8000 typ host
-  if (sscanf(candidate_start, "%s %d %s %" PRIu32 " %s %" PRIu32 " typ %s",
+  //
+  // %s with no field width is unbounded — sscanf will write past
+  // candidate->foundation/transport (33 bytes each) or addrstring/type
+  // (ADDRSTRLEN/16 bytes) for any over-length token, smashing the stack
+  // canary. Field widths below must stay in sync with those buffer sizes
+  // (each is one less than the destination array size, for the NUL).
+  if (sscanf(candidate_start, "%32s %d %32s %" PRIu32 " %63s %" PRIu32 " typ %15s",
              candidate->foundation,
              &candidate->component,
              candidate->transport,
@@ -98,7 +122,9 @@ int ice_candidate_from_description(IceCandidate* candidate, char* description, c
              addrstring,
              &port,
              type) != 7) {
-    LOGE("Failed to parse ICE candidate description");
+    /* No visibility into *why* — dump the actual line so the next failure
+     * shows exactly which token(s) didn't match, instead of guessing. */
+    LOGE("Failed to parse ICE candidate description: '%s'", description);
     return -1;
   }
 

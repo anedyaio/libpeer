@@ -139,10 +139,18 @@ int mdns_resolve_addr(const char* hostname, Address* addr) {
   maxfd = udp_socket.fd;
   FD_ZERO(&rfds);
 
-  for (send_retry = 3; send_retry > 0; send_retry--) {
+  /* Was 3 send x 5 recv x 1s = 15 SECONDS of blocking per hostname that does
+   * not resolve. Chrome obfuscates host candidates behind "<uuid>.local" mDNS
+   * names, and mDNS is link-local — so on a cross-network call EVERY one of
+   * them is unresolvable and each burns 15s inside offer processing. Measured
+   * 30s between receiving an offer and parsing its candidates, which delays
+   * the SDP answer long past the point the browser is still interested.
+   * A same-LAN peer answers in well under a second, so 1 x 2 x 1s is ample
+   * while capping the cross-network penalty at ~2s. */
+  for (send_retry = 1; send_retry > 0; send_retry--) {
     size = mdns_build_query(hostname, buf, sizeof(buf));
     udp_socket_sendto(&udp_socket, &mcast_addr, buf, size);
-    for (recv_retry = 5; recv_retry > 0; recv_retry--) {
+    for (recv_retry = 2; recv_retry > 0; recv_retry--) {
       FD_SET(udp_socket.fd, &rfds);
       ret = select(maxfd + 1, &rfds, NULL, NULL, &tv);
 

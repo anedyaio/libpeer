@@ -8,13 +8,21 @@
 
 void utils_random_string(char* s, const int len) {
   int i;
+  static int seeded = 0;
 
   static const char alphanum[] =
       "0123456789"
       "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
       "abcdefghijklmnopqrstuvwxyz";
 
-  srand(time(NULL));
+  /* Seed once. Re-seeding with time(NULL) on every call meant two calls within
+   * the same second replayed the identical sequence — agent_create_ice_credential()
+   * calls this back to back, so local_upwd began with the same characters as
+   * local_ufrag instead of being an independent secret. */
+  if (!seeded) {
+    seeded = 1;
+    srand(time(NULL));
+  }
 
   for (i = 0; i < len; ++i) {
     s[i] = alphanum[rand() % (sizeof(alphanum) - 1)];

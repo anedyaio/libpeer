@@ -27,8 +27,10 @@ int ports_get_host_addr(Address* addr, const char* iface_prefix) {
 #if CONFIG_USE_LWIP
   struct netif* netif;
   int i;
+  (void)i;
   for (netif = netif_list; netif != NULL; netif = netif->next) {
     switch (addr->family) {
+#if CONFIG_IPV6
       case AF_INET6:
         for (i = 0; i < LWIP_IPV6_NUM_ADDRESSES; i++) {
           if (!ip6_addr_isany(netif_ip6_addr(netif, i))) {
@@ -38,10 +40,11 @@ int ports_get_host_addr(Address* addr, const char* iface_prefix) {
           }
         }
         break;
+#endif
       case AF_INET:
       default:
-        if (!ip_addr_isany(&netif->ip_addr)) {
-          memcpy(&addr->sin.sin_addr, &netif->ip_addr.u_addr.ip4, 4);
+        if (!ip4_addr_isany(netif_ip4_addr(netif))) {
+          memcpy(&addr->sin.sin_addr, netif_ip4_addr(netif), 4);
           ret = 1;
         }
         break;
@@ -89,9 +92,11 @@ int ports_get_host_addr(Address* addr, const char* iface_prefix) {
     }
 
     switch (ifa->ifa_addr->sa_family) {
+#if CONFIG_IPV6
       case AF_INET6:
         memcpy(&addr->sin6, ifa->ifa_addr, sizeof(struct sockaddr_in6));
         break;
+#endif
       case AF_INET:
       default:
         memcpy(&addr->sin, ifa->ifa_addr, sizeof(struct sockaddr_in));
@@ -106,7 +111,6 @@ int ports_get_host_addr(Address* addr, const char* iface_prefix) {
 }
 
 int ports_resolve_addr(const char* host, Address* addr) {
-  char addr_string[ADDRSTRLEN];
   int ret = -1;
   struct addrinfo hints, *res, *p;
   int status;
@@ -124,9 +128,11 @@ int ports_resolve_addr(const char* host, Address* addr) {
   for (p = res; p != NULL; p = p->ai_next) {
     if (p->ai_family == addr->family) {
       switch (addr->family) {
+#if CONFIG_IPV6
         case AF_INET6:
           memcpy(&addr->sin6, p->ai_addr, sizeof(struct sockaddr_in6));
           break;
+#endif
         case AF_INET:
         default:
           memcpy(&addr->sin, p->ai_addr, sizeof(struct sockaddr_in));
@@ -136,16 +142,36 @@ int ports_resolve_addr(const char* host, Address* addr) {
     }
   }
 
+#if !CONFIG_USE_LWIP
+  char addr_string[ADDRSTRLEN];
   addr_to_string(addr, addr_string, sizeof(addr_string));
   LOGI("Resolved %s -> %s", host, addr_string);
+#endif
   freeaddrinfo(res);
   return ret;
 }
 
+/* Despite the name, this is only ever used for short, relative timeouts
+ * (see agent->binding_request_time / CONFIG_KEEPALIVE_TIMEOUT in
+ * peer_connection.c) — never as an actual wall-clock/date value. The old
+ * implementation returned real Unix-epoch milliseconds truncated into a
+ * uint32_t, which can hold at most ~49.7 days of milliseconds; epoch
+ * time is already decades past that, so the cast wrapped on every call.
+ * Because the keepalive check subtracts as unsigned, any wrap between the
+ * "seed" call and the "check" call underflows to a huge value, blowing
+ * past the 10s threshold regardless of real elapsed time — this is what
+ * closed the connection instantly (or after an arbitrary short delay) in
+ * testing, every time. sys_now() is lwIP's own monotonic "ms since boot"
+ * counter: no epoch-scale values to wrap, and it's what ports_sleep_ms()
+ * already uses below for the same CONFIG_USE_LWIP build. */
 uint32_t ports_get_epoch_time() {
+#if CONFIG_USE_LWIP
+  return sys_now();
+#else
   struct timeval tv;
   gettimeofday(&tv, NULL);
   return (uint32_t)tv.tv_sec * 1000 + tv.tv_usec / 1000;
+#endif
 }
 
 void ports_sleep_ms(int ms) {
