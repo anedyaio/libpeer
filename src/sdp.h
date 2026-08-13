@@ -10,17 +10,17 @@
 #define ICE_LITE 0
 #endif
 
-void sdp_append_h264(char* sdp);
+void sdp_append_h264(char* sdp, const char* mid, int pt, const char* profile_level_id);
 
-void sdp_append_pcma(char* sdp);
+void sdp_append_pcma(char* sdp, const char* mid);
 
-void sdp_append_pcmu(char* sdp);
+void sdp_append_pcmu(char* sdp, const char* mid);
 
-void sdp_append_opus(char* sdp);
+void sdp_append_opus(char* sdp, const char* mid);
 
 void sdp_append_datachannel(char* sdp);
 
-void sdp_create(char* sdp, int b_video, int b_audio, int b_datachannel);
+void sdp_create(char* sdp, int b_video, int b_audio, int b_datachannel, const char* video_mid, const char* audio_mid);
 
 int sdp_append(char* sdp, const char* format, ...);
 
