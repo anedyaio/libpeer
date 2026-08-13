@@ -28,22 +28,30 @@ typedef enum StunClass {
 
 typedef enum StunMethod {
 
-  STUN_METHOD_BINDING = 0x0001,
-  STUN_METHOD_ALLOCATE = 0x0003,
+  STUN_METHOD_BINDING          = 0x0001,
+  STUN_METHOD_ALLOCATE         = 0x0003,
+  STUN_METHOD_REFRESH          = 0x0004,
+  STUN_METHOD_DATA             = 0x0007,  /* TURN Data indication */
+  STUN_METHOD_CREATEPERMISSION = 0x0008,
+  STUN_METHOD_CHANNELBIND      = 0x0009,
 
 } StunMethod;
 
 typedef enum StunAttrType {
 
-  STUN_ATTR_TYPE_MAPPED_ADDRESS = 0x0001,
-  STUN_ATTR_TYPE_USERNAME = 0x0006,
-  STUN_ATTR_TYPE_MESSAGE_INTEGRITY = 0x0008,
-  STUN_ATTR_TYPE_LIFETIME = 0x000d,
-  STUN_ATTR_TYPE_REALM = 0x0014,
-  STUN_ATTR_TYPE_NONCE = 0x0015,
+  STUN_ATTR_TYPE_MAPPED_ADDRESS      = 0x0001,
+  STUN_ATTR_TYPE_USERNAME            = 0x0006,
+  STUN_ATTR_TYPE_MESSAGE_INTEGRITY   = 0x0008,
+  STUN_ATTR_TYPE_ERROR_CODE          = 0x0009,
+  STUN_ATTR_TYPE_CHANNEL_NUMBER      = 0x000c,  /* TURN ChannelBind */
+  STUN_ATTR_TYPE_LIFETIME            = 0x000d,
+  STUN_ATTR_TYPE_XOR_PEER_ADDRESS    = 0x0012,  /* TURN CreatePermission/ChannelBind */
+  STUN_ATTR_TYPE_DATA                = 0x0013,  /* TURN Data indication payload */
+  STUN_ATTR_TYPE_REALM               = 0x0014,
+  STUN_ATTR_TYPE_NONCE               = 0x0015,
   STUN_ATTR_TYPE_XOR_RELAYED_ADDRESS = 0x0016,
   STUN_ATTR_TYPE_REQUESTED_TRANSPORT = 0x0019,
-  STUN_ATTR_TYPE_XOR_MAPPED_ADDRESS = 0x0020,
+  STUN_ATTR_TYPE_XOR_MAPPED_ADDRESS  = 0x0020,
   STUN_ATTR_TYPE_PRIORITY = 0x0024,
   STUN_ATTR_TYPE_USE_CANDIDATE = 0x0025,
   STUN_ATTR_TYPE_FINGERPRINT = 0x8028,
@@ -85,6 +93,8 @@ struct StunAttribute {
 struct StunMessage {
   StunClass stunclass;
   StunMethod stunmethod;
+  uint16_t error_code;   /* populated when stunclass == STUN_CLASS_ERROR */
+  uint32_t lifetime;     /* seconds; populated from TURN Allocate/Refresh success responses */
   uint32_t fingerprint;
   char message_integrity[20];
   char username[128];

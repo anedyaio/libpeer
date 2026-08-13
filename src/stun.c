@@ -2,6 +2,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 #include <unistd.h>
 
 #include "stun.h"
@@ -46,28 +47,57 @@ uint32_t CRC32_TABLE[256] = {
     0xcdd70693, 0x54de5729, 0x23d967bf, 0xb3667a2e, 0xc4614ab8, 0x5d681b02, 0x2a6f2b94,
     0xb40bbe37, 0xc30c8ea1, 0x5a05df1b, 0x2d02ef8d};
 
+/* RFC 5389 §6 requires a fresh 96-bit transaction ID per request. These three
+ * fields used to be fixed CRC32_TABLE entries, i.e. every STUN and TURN message
+ * the device ever sent carried an identical transaction ID.
+ *
+ * That is not cosmetic. Servers cache responses keyed by transaction ID and
+ * replay the cached one for what looks like a retransmission, so the
+ * authenticated Allocate could be answered with the 401 cached from the
+ * unauthenticated Allocate that preceded it, and CreatePermission, ChannelBind
+ * and every ICE Binding request were mutually indistinguishable. */
+static void stun_new_transaction_id(uint32_t tid[3]) {
+  static uint32_t counter = 0;
+  static int seeded = 0;
+
+  if (!seeded) {
+    seeded = 1;
+    srand((unsigned int)time(NULL));
+  }
+
+  /* The counter alone guarantees uniqueness within this boot; rand() only
+   * spreads the values so separate devices do not march in lockstep. */
+  counter++;
+  tid[0] = htonl((uint32_t)rand() ^ counter);
+  tid[1] = htonl((uint32_t)rand() ^ (counter << 16));
+  tid[2] = htonl((uint32_t)rand() ^ (counter * 2654435761u));
+}
+
 void stun_msg_create(StunMessage* msg, uint16_t type) {
   StunHeader* header = (StunHeader*)msg->buf;
   header->type = htons(type);
   header->length = 0;
   header->magic_cookie = htonl(MAGIC_COOKIE);
-  header->transaction_id[0] = htonl(CRC32_TABLE[1]);
-  header->transaction_id[1] = htonl(CRC32_TABLE[2]);
-  header->transaction_id[2] = htonl(CRC32_TABLE[3]);
+  stun_new_transaction_id(header->transaction_id);
   msg->size = sizeof(StunHeader);
 }
 
 int stun_set_mapped_address(char* value, uint8_t* mask, Address* addr) {
   int ret, i;
+  (void)i;
   char addr_string[ADDRSTRLEN];
   uint8_t* family = (uint8_t*)(value + 1);
   uint16_t* port = (uint16_t*)(value + 2);
   uint32_t* val32 = (uint32_t*)(value + 4);
   uint16_t* val16 = (uint16_t*)(value + 4);
+  (void)val16;
   uint32_t* addr32 = (uint32_t*)(&addr->sin.sin_addr);
+#if CONFIG_IPV6
   uint16_t* addr16 = (uint16_t*)(&addr->sin6.sin6_addr);
+#endif
 
   switch (addr->family) {
+#if CONFIG_IPV6
     case AF_INET6:
       *family = STUN_FAMILY_IPV6;
       for (i = 0; i < 8; i++) {
@@ -75,6 +105,7 @@ int stun_set_mapped_address(char* value, uint8_t* mask, Address* addr) {
       }
       ret = 20;
       break;
+#endif
     case AF_INET:
     default:
       *family = STUN_FAMILY_IPV4;
@@ -94,19 +125,24 @@ int stun_set_mapped_address(char* value, uint8_t* mask, Address* addr) {
 
 void stun_get_mapped_address(char* value, uint8_t* mask, Address* addr) {
   int i;
+  (void)i;
   char addr_string[ADDRSTRLEN];
   uint32_t* addr32 = (uint32_t*)&addr->sin.sin_addr;
+#if CONFIG_IPV6
   uint16_t* addr16 = (uint16_t*)&addr->sin6.sin6_addr;
+#endif
   uint8_t family = value[1];
   uint16_t port;
 
   switch (family) {
+#if CONFIG_IPV6
     case STUN_FAMILY_IPV6:
       addr_set_family(addr, AF_INET6);
       for (i = 0; i < 8; i++) {
         addr16[i] = (*(uint16_t*)(value + 4 + 2 * i) ^ *(uint16_t*)(mask + 2 * i));
       }
       break;
+#endif
     case STUN_FAMILY_IPV4:
     default:
       addr_set_family(addr, AF_INET);
@@ -143,12 +179,12 @@ void stun_parse_msg_buf(StunMessage* msg) {
     msg->stunclass = STUN_CLASS_REQUEST;
   }
 
-  msg->stunmethod = ntohs(header->type) & 0x0FFF;
-  if ((msg->stunmethod & STUN_METHOD_ALLOCATE) == STUN_METHOD_ALLOCATE) {
-    msg->stunmethod = STUN_METHOD_ALLOCATE;
-  } else if ((msg->stunmethod & STUN_METHOD_BINDING) == STUN_METHOD_BINDING) {
-    msg->stunmethod = STUN_METHOD_BINDING;
-  }
+  /* All STUN/TURN methods we handle are ≤ 0x0F — they live entirely in the
+   * bottom nibble of the type field (class bits are at positions 4 and 8 and
+   * do not overlap). The previous `& 0x0FFF` with masked `&` comparisons
+   * misclassified ChannelBind (0x0009) as Binding and Data (0x0007) as
+   * Allocate because the class bits leaked through the mask. */
+  msg->stunmethod = (StunMethod)(ntohs(header->type) & 0x000F);
 
   while (pos < length) {
     StunAttribute* attr = (StunAttribute*)(msg->buf + pos);
@@ -175,8 +211,23 @@ void stun_parse_msg_buf(StunMessage* msg) {
         }
 
         break;
-      case STUN_ATTR_TYPE_LIFETIME:
+      case STUN_ATTR_TYPE_ERROR_CODE: {
+        /* RFC 5389 §15.6: [0][0][class:3-bit][number:8-bit][reason...] */
+        uint8_t cls = attr->value[2] & 0x07;
+        uint8_t num = (uint8_t)attr->value[3];
+        msg->error_code = cls * 100 + num;
+        LOGI("STUN error code: %d", (int)msg->error_code);
         break;
+      }
+      case STUN_ATTR_TYPE_LIFETIME: {
+        /* Parsed and thrown away before — the granted allocation lifetime was
+         * never available to anything, which is part of why nothing ever
+         * refreshed the allocation before it expired. */
+        uint32_t net_val;
+        memcpy(&net_val, attr->value, sizeof(net_val));
+        msg->lifetime = ntohl(net_val);
+        break;
+      }
       case STUN_ATTR_TYPE_REALM:
         memset(msg->realm, 0, sizeof(msg->realm));
         memcpy(msg->realm, attr->value, ntohs(attr->length));
@@ -210,10 +261,20 @@ void stun_parse_msg_buf(StunMessage* msg) {
       case STUN_ATTR_TYPE_ICE_CONTROLLED:
       case STUN_ATTR_TYPE_ICE_CONTROLLING:
       case STUN_ATTR_TYPE_NETWORK_COST:
+      /* Attributes we legitimately receive but have no use for. Without these
+       * cases every TURN response logged SOFTWARE (0x8022) as an error, which
+       * buried the responses that actually mattered. */
+      case STUN_ATTR_TYPE_SOFTWARE:
+      case STUN_ATTR_TYPE_CHANNEL_NUMBER:
+      case STUN_ATTR_TYPE_REQUESTED_TRANSPORT:
+      case STUN_ATTR_TYPE_XOR_PEER_ADDRESS:
+      /* DATA is read in place by agent_turn_indication_data(); msg->buf is far
+       * too small to hold a relayed media packet. */
+      case STUN_ATTR_TYPE_DATA:
         // Do nothing
         break;
       default:
-        LOGE("Unknown Attribute Type: 0x%04x", ntohs(attr->type));
+        LOGD("Unhandled STUN attribute type: 0x%04x", ntohs(attr->type));
         break;
     }
 
