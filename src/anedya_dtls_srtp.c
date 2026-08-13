@@ -11,9 +11,15 @@
 #endif
 #include "mbedtls/sha256.h"
 #include "mbedtls/ssl.h"
+#include "mbedtls/ssl_cookie.h"
+#include "mbedtls/timing.h"
+#include "mbedtls/x509_crt.h"
+
 #include "ports.h"
 #include "socket.h"
 #include "utils.h"
+
+#include <os/os.h>
 
 int dtls_srtp_udp_send(void* ctx, const uint8_t* buf, size_t len) {
   DtlsSrtp* dtls_srtp = (DtlsSrtp*)ctx;
@@ -146,6 +152,30 @@ static void dtls_srtp_debug(void* ctx, int level, const char* file, int line, co
 #endif
 
 int dtls_srtp_init(DtlsSrtp* dtls_srtp, DtlsSrtpRole role, void* user_data) {
+  /* libsrtp requires a one-time global srtp_init() before ANY srtp_create()
+   * call; without it every srtp_create() fails, srtp_in/srtp_out stay NULL,
+   * and RTP goes out unencrypted (which the browser silently discards).
+   * Upstream libpeer does this in peer_init() (src/peer.c) — but peer.c is
+   * not part of this component's build, because it also pulls in the
+   * usrsctp/DataChannel path this project deliberately excludes. Doing it
+   * here keeps the dependency out while guaranteeing it happens before the
+   * first session is created. */
+  static int s_srtp_initialized = 0;
+  if (!s_srtp_initialized) {
+    srtp_err_status_t srtp_status = srtp_init();
+    if (srtp_status != srtp_err_status_ok) {
+      /* Deliberately NOT fatal: returning early here skips the rest of this
+       * function — including dtls_srtp_selfsign_cert() — which leaves the
+       * local fingerprint empty and makes the DTLS handshake fail outright
+       * with MBEDTLS_ERR_SSL_BAD_INPUT_DATA (-0x7100). Better to carry on
+       * with a working handshake and a loud error than to break both. */
+      LOGE("libsrtp srtp_init() FAILED status=%d — SRTP will not work", (int)srtp_status);
+    } else {
+      s_srtp_initialized = 1;
+      LOGI("libsrtp initialized");
+    }
+  }
+
   static const mbedtls_ssl_srtp_profile default_profiles[] = {
       MBEDTLS_TLS_SRTP_AES128_CM_HMAC_SHA1_80,
       MBEDTLS_TLS_SRTP_AES128_CM_HMAC_SHA1_32,
@@ -274,7 +304,7 @@ static int dtls_srtp_key_derivation(DtlsSrtp* dtls_srtp, const unsigned char* ma
   const uint8_t* server_key = client_key + SRTP_MASTER_KEY_LENGTH;
   const uint8_t* client_salt = server_key + SRTP_MASTER_KEY_LENGTH;
   const uint8_t* server_salt = client_salt + SRTP_MASTER_SALT_LENGTH;
-  uint8_t *local_key, *remote_key, *local_salt, *remote_salt;
+  const uint8_t *local_key, *remote_key, *local_salt, *remote_salt;
   if (dtls_srtp->role == DTLS_SRTP_ROLE_SERVER) {
     local_key = server_key;
     local_salt = server_salt;
@@ -300,8 +330,11 @@ static int dtls_srtp_key_derivation(DtlsSrtp* dtls_srtp, const unsigned char* ma
   dtls_srtp->remote_policy.key = dtls_srtp->remote_policy_key;
   dtls_srtp->remote_policy.next = NULL;
 
-  if (srtp_create(&dtls_srtp->srtp_in, &dtls_srtp->remote_policy) != srtp_err_status_ok) {
-    LOGD("Error creating inbound SRTP session for component");
+  /* Was LOGD — invisible at this build's INFO log level, which is precisely
+   * why a failure here presented as "everything connects but no video". */
+  srtp_err_status_t srtp_in_err = srtp_create(&dtls_srtp->srtp_in, &dtls_srtp->remote_policy);
+  if (srtp_in_err != srtp_err_status_ok) {
+    LOGE("Error creating inbound SRTP session: %d", (int)srtp_in_err);
     return -1;
   }
 
@@ -384,6 +417,18 @@ static int dtls_srtp_do_handshake(DtlsSrtp* dtls_srtp) {
   do {
     ret = mbedtls_ssl_handshake(&dtls_srtp->ssl);
 
+    /* WANT_READ/WANT_WRITE means the non-blocking BIO callback couldn't
+     * make progress right now (no data yet, or sendto() couldn't get a
+     * pbuf) — retrying with zero delay busy-spins as fast as the CPU can
+     * go. In testing this produced ~30 sendto() "Not enough space"
+     * failures within single-digit milliseconds of each other: the spin
+     * itself was likely starving the WiFi/lwIP driver task of the CPU time
+     * it needed to actually free the buffer we were waiting on. A small
+     * yield breaks that self-inflicted contention. */
+    if (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE) {
+      rtos_delay_milliseconds(2);
+    }
+
   } while (ret == MBEDTLS_ERR_SSL_WANT_READ || ret == MBEDTLS_ERR_SSL_WANT_WRITE);
 
   return ret;
@@ -458,8 +503,21 @@ int dtls_srtp_handshake(DtlsSrtp* dtls_srtp, Address* addr) {
     return -1;
   }
 
+  /* This result was previously fetched and discarded. It's the definitive
+   * statement of whether a DTLS-SRTP protection profile was actually agreed;
+   * MBEDTLS_TLS_SRTP_UNSET (0) means the use_srtp extension never negotiated,
+   * so no keying material is exported and srtp_in/srtp_out are never created
+   * — leaving the RTP path unencrypted. state tells us whether the key
+   * derivation callback (which is what builds those sessions) ran at all. */
   mbedtls_dtls_srtp_info dtls_srtp_negotiation_result;
   mbedtls_ssl_get_dtls_srtp_negotiation_result(&dtls_srtp->ssl, &dtls_srtp_negotiation_result);
+#if ANEDYA_WEBRTC_DEBUG
+  LOGI("DTLS handshake OK: srtp_profile=%d state=%d srtp_in=%p srtp_out=%p",
+       (int)dtls_srtp_negotiation_result.MBEDTLS_PRIVATE(chosen_dtls_srtp_profile),
+       (int)dtls_srtp->state, (void*)dtls_srtp->srtp_in, (void*)dtls_srtp->srtp_out);
+#else
+  (void)dtls_srtp_negotiation_result;
+#endif
 
   return ret;
 }
@@ -468,6 +526,13 @@ void dtls_srtp_reset_session(DtlsSrtp* dtls_srtp) {
   if (dtls_srtp->state == DTLS_SRTP_STATE_CONNECTED) {
     srtp_dealloc(dtls_srtp->srtp_in);
     srtp_dealloc(dtls_srtp->srtp_out);
+    /* srtp_dealloc() frees the session but doesn't clear the pointer —
+     * left as-is, dtls_srtp_decrypt_rtp_packet() etc. would dereference a
+     * dangling pointer on any packet processed between this reset and the
+     * next successful key derivation, which is a crash either way but a
+     * much harder one to diagnose than a clean NULL. */
+    dtls_srtp->srtp_in = NULL;
+    dtls_srtp->srtp_out = NULL;
     mbedtls_ssl_session_reset(&dtls_srtp->ssl);
   }
 
@@ -506,18 +571,52 @@ int dtls_srtp_probe(uint8_t* buf) {
   return (buf[0] == 0x17);
 }
 
+/* srtp_in/srtp_out are only valid once dtls_srtp_key_derivation() has run
+ * (during the handshake) and until the next dtls_srtp_reset_session(). A
+ * packet arriving outside that window — e.g. right as ICE completes but
+ * before/after that lifetime — previously dereferenced NULL or a stale
+ * pointer straight into srtp_get_stream(), crashing the device (AP crash,
+ * reset reason 0x12, PC inside srtp_get_stream) rather than just dropping
+ * the one packet it couldn't process yet. */
 void dtls_srtp_decrypt_rtp_packet(DtlsSrtp* dtls_srtp, uint8_t* packet, int* bytes) {
+  if (!dtls_srtp->srtp_in) {
+    return;
+  }
   srtp_unprotect(dtls_srtp->srtp_in, packet, bytes);
 }
 
 void dtls_srtp_decrypt_rtcp_packet(DtlsSrtp* dtls_srtp, uint8_t* packet, int* bytes) {
+  if (!dtls_srtp->srtp_in) {
+    return;
+  }
   srtp_unprotect_rtcp(dtls_srtp->srtp_in, packet, bytes);
 }
 
 void dtls_srtp_encrypt_rtp_packet(DtlsSrtp* dtls_srtp, uint8_t* packet, int* bytes) {
-  srtp_protect(dtls_srtp->srtp_out, packet, bytes);
+  if (!dtls_srtp->srtp_out) {
+    /* Rate-limited: if this fires, SRTP keying never happened and the caller
+     * is about to put PLAINTEXT RTP on the wire, which the browser silently
+     * discards on a DTLS-SRTP session — exactly the "packets flow but nothing
+     * renders" symptom. */
+    static uint32_t s_no_srtp_out = 0;
+    if ((s_no_srtp_out++ % 500) == 0) {
+      LOGE("srtp_out is NULL — sending UNENCRYPTED RTP (count %u)", (unsigned)s_no_srtp_out);
+    }
+    return;
+  }
+
+  srtp_err_status_t err = srtp_protect(dtls_srtp->srtp_out, packet, bytes);
+  if (err != srtp_err_status_ok) {
+    static uint32_t s_protect_fail = 0;
+    if ((s_protect_fail++ % 500) == 0) {
+      LOGE("srtp_protect failed: %d (count %u)", (int)err, (unsigned)s_protect_fail);
+    }
+  }
 }
 
 void dtls_srtp_encrypt_rctp_packet(DtlsSrtp* dtls_srtp, uint8_t* packet, int* bytes) {
+  if (!dtls_srtp->srtp_out) {
+    return;
+  }
   srtp_protect_rtcp(dtls_srtp->srtp_out, packet, bytes);
 }
