@@ -1,110 +1,103 @@
-cmake_minimum_required(VERSION 3.16)
-cmake_policy(VERSION 3.16)
-
-include(${CMAKE_CURRENT_LIST_DIR}/third_party/coreHTTP/httpFilePaths.cmake)
-include(${CMAKE_CURRENT_LIST_DIR}/third_party/coreMQTT/mqttFilePaths.cmake)
-
-if (DEFINED ENV{IDF_PATH})
-  file(GLOB ESP32_CODES "./src/*.c")
-  idf_component_register(
-   SRCS ${ESP32_CODES} ${HTTP_SOURCES} ${MQTT_SOURCES} ${MQTT_SERIALIZER_SOURCES}
-   INCLUDE_DIRS "./include" ${HTTP_INCLUDE_PUBLIC_DIRS} ${MQTT_INCLUDE_PUBLIC_DIRS}
-   PRIV_INCLUDE_DIRS "./src"
-   REQUIRES mbedtls srtp json esp_netif
-  )
-  add_definitions("-DCONFIG_USE_LWIP=1" "-DCONFIG_USE_USRSCTP=0" "-DCONFIG_AUDIO_BUFFER_SIZE=8096" "-DCONFIG_DATA_BUFFER_SIZE=102400" "-D__BYTE_ORDER=__LITTLE_ENDIAN" "-DHTTP_DO_NOT_USE_CUSTOM_CONFIG" "-DMQTT_DO_NOT_USE_CUSTOM_CONFIG")
-  return()
-endif()
-
-project(peer)
-
-option(ENABLE_TESTS "Enable tests" OFF)
-option(BUILD_SHARED_LIBS "Build shared libraries" ON)
-option(ADDRESS_SANITIZER "Build with AddressSanitizer." OFF)
-option(MEMORY_SANITIZER "Build with MemorySanitizer." OFF)
-option(THREAD_SANITIZER "Build with ThreadSanitizer." OFF)
-option(UNDEFINED_BEHAVIOR_SANITIZER "Build with UndefinedBehaviorSanitizer." OFF)
-
-include(ExternalProject)
-
-include_directories(${CMAKE_BINARY_DIR}/dist/include ${CMAKE_BINARY_DIR}/dist/include/cjson)
-
-link_directories(${CMAKE_BINARY_DIR}/dist/lib)
-
-set(DEP_LIBS "srtp2" "usrsctp" "mbedtls" "mbedcrypto" "mbedx509" "cjson")
-# Extended debug information (symbols, source code, and macro definitions)
-set(CMAKE_C_FLAGS_DEBUG "${CMAKE_C_FLAGS_DEBUG} -g3")
-set(CMAKE_CXX_FLAGS_DEBUG "${CMAKE_CXX_FLAGS_DEBUG} -g3")
-
-function(enableSanitizer SANITIZER)
-  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -O0 -g -fsanitize=${SANITIZER} -fno-omit-frame-pointer -fno-optimize-sibling-calls" PARENT_SCOPE)
-  set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS} -fsanitize=${SANITIZER}" PARENT_SCOPE)
-endfunction()
-
-if(ADDRESS_SANITIZER)
-  enableSanitizer("address")
-endif()
-
-if(MEMORY_SANITIZER)
-  enableSanitizer("memory")
-  set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -fsanitize-memory-track-origins")
-  set(CMAKE_CXX_FLAGS "${CMAKE_CXX_FLAGS} -fsanitize-memory-track-origins")
-endif()
-
-if(THREAD_SANITIZER)
-  enableSanitizer("thread")
-endif()
-
-if(UNDEFINED_BEHAVIOR_SANITIZER)
-  enableSanitizer("undefined")
-endif()
-
-add_definitions("-Wunused-variable -Werror=sequence-point -Werror=pointer-sign -Werror=return-type -Werror=sizeof-pointer-memaccess -Wincompatible-pointer-types -DHTTP_DO_NOT_USE_CUSTOM_CONFIG -DMQTT_DO_NOT_USE_CUSTOM_CONFIG")
-
-add_subdirectory(src)
-add_subdirectory(examples)
-
-if(ENABLE_TESTS)
-  add_subdirectory(tests)
-endif()
-
-ExternalProject_Add(cjson
-  SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/cJSON
-  CMAKE_ARGS
-    -DCMAKE_C_FLAGS="-fPIC"
-    -DBUILD_SHARED_LIBS=off
-    -DENABLE_CJSON_TEST=off
-    -DCMAKE_INSTALL_PREFIX=${CMAKE_BINARY_DIR}/dist
-    -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}
+set(incs
+    include
+    src
+    third_party/cJSON
+    third_party/libsrtp/include
+    third_party/libsrtp/crypto/include
+    third_party/miniz
 )
 
-ExternalProject_Add(mbedtls
-  SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls
-  CMAKE_ARGS
-    -DCMAKE_C_FLAGS="-fPIC"
-    -DENABLE_TESTING=off
-    -DENABLE_PROGRAMS=off
-    -DCMAKE_INSTALL_PREFIX=${CMAKE_BINARY_DIR}/dist
-    -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}
-)
-file(READ ${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls/include/mbedtls/mbedtls_config.h INPUT_CONTENT)
-string(REPLACE "//#define MBEDTLS_SSL_DTLS_SRTP" "#define MBEDTLS_SSL_DTLS_SRTP" MODIFIED_CONTENT ${INPUT_CONTENT})
-file(WRITE ${CMAKE_CURRENT_SOURCE_DIR}/third_party/mbedtls/include/mbedtls/mbedtls_config.h ${MODIFIED_CONTENT})
+set(srcs 
+    # libpeer
+    src/address.c
+    src/agent.c
+    src/base64.c
+    src/anedya_dtls_srtp.c
+    src/ice.c
+    src/mdns.c
+    src/peer_connection.c
+    src/ports.c
+    src/rtcp.c
+    src/rtp.c
+    src/sctp.c
+    src/sdp.c
+    src/socket.c
+    src/stun.c
+    src/utils.c
+    src/webrtc_log_redirect.c
 
-ExternalProject_Add(srtp2
-  SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/libsrtp
-  CMAKE_ARGS
-    -DCMAKE_C_FLAGS="-fPIC"
-    -DTEST_APPS=off
-    -DCMAKE_INSTALL_PREFIX=${CMAKE_BINARY_DIR}/dist
-    -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}
+    # cJSON (already provided by Beken usually, but if needed we can compile it. Beken has cjson component)
+
+    # miniz (raw inflate/deflate only) — offers/answers over Anedya Commands are
+    # base64(deflate(SDP JSON)) to fit the command payload budget.
+    third_party/miniz/miniz.c
+    third_party/miniz/miniz_tinfl.c
+    third_party/miniz/miniz_tdef.c
+
+    # libsrtp
+    third_party/libsrtp/srtp/srtp.c
+    third_party/libsrtp/crypto/kernel/crypto_kernel.c
+    third_party/libsrtp/crypto/kernel/alloc.c
+    third_party/libsrtp/crypto/kernel/key.c
+    third_party/libsrtp/crypto/kernel/err.c
+    third_party/libsrtp/crypto/hash/hmac_mbedtls.c
+    third_party/libsrtp/crypto/hash/hmac.c
+    third_party/libsrtp/crypto/hash/auth.c
+    third_party/libsrtp/crypto/hash/null_auth.c
+    # Known-answer test vectors. The srtp_auth_type_t / srtp_cipher_type_t
+    # descriptors in hmac_mbedtls.c, aes_icm_mbedtls.c and aes_gcm_mbedtls.c
+    # reference these unconditionally, and srtp_init() -> crypto_kernel_init()
+    # walks those descriptors — so they are required as soon as srtp_init() is
+    # actually called, not optional test-only code.
+    third_party/libsrtp/crypto/hash/auth_test_cases.c
+    third_party/libsrtp/crypto/cipher/cipher_test_cases.c
+    third_party/libsrtp/crypto/replay/rdbx.c
+    third_party/libsrtp/crypto/replay/rdb.c
+    third_party/libsrtp/crypto/cipher/cipher.c
+    # aes_gcm_mbedtls.c intentionally omitted — its cipher types are declared
+    # only under #ifdef GCM (cipher_types.h), which is disabled because this
+    # implementation fails libsrtp's known-answer self-test and that aborted
+    # srtp_init() entirely. See crypto/include/srtp_config.h for the details.
+    third_party/libsrtp/crypto/cipher/aes_icm_mbedtls.c
+    third_party/libsrtp/crypto/cipher/null_cipher.c
+    third_party/libsrtp/crypto/math/datatypes.c
 )
 
-ExternalProject_Add(usrsctp
-  SOURCE_DIR ${CMAKE_CURRENT_SOURCE_DIR}/third_party/usrsctp
-  CMAKE_ARGS
-    -DCMAKE_C_FLAGS="-fPIC"
-    -Dsctp_build_programs=off
-    -DCMAKE_INSTALL_PREFIX=${CMAKE_BINARY_DIR}/dist
-    -DCMAKE_TOOLCHAIN_FILE=${CMAKE_TOOLCHAIN_FILE}
+set(priv_req psa_mbedtls json lwip_intf_v2_1 os)
+
+# Beken requires a component registration
+armino_component_register(
+    SRCS "${srcs}" 
+    INCLUDE_DIRS "${incs}" 
+    PRIV_REQUIRES "${priv_req}"
+)
+
+# Definitions required by libpeer and libsrtp
+target_compile_definitions(${COMPONENT_TARGET} PRIVATE
+    -DCONFIG_USE_LWIP=1
+    -DCONFIG_AUDIO_BUFFER_SIZE=8096
+    -DCONFIG_DATA_BUFFER_SIZE=102400
+    -D__BYTE_ORDER=__LITTLE_ENDIAN
+    -DHAVE_STDLIB_H
+    -DHAVE_STRING_H
+    -DHAVE_STDINT_H
+    -DHAVE_INTTYPES_H
+    # -DGCM deliberately NOT defined. It gates registration of the AES-GCM
+    # cipher suites in crypto_kernel_init(), and this port's
+    # aes_gcm_mbedtls.c fails its known-answer self-test
+    # ("libsrtp cipher self-test FAILED: id=6 status=2", id 6 =
+    # SRTP_AES_GCM_128, status 2 = bad_param). srtp_init() aborts if ANY
+    # registered algorithm fails self-test, so a broken GCM took down SRTP
+    # entirely — leaving srtp_in/srtp_out NULL and the RTP path unencrypted.
+    # WebRTC here negotiates AES128_CM_HMAC_SHA1_80 (srtp_profile=1, cipher
+    # id 1), so GCM is not needed; skipping it avoids the bad self-test
+    # rather than shipping a crypto implementation known to be wrong.
+    -DMBEDTLS
+    -DSRTP_SUPPORT_MBEDTLS
+    # libsrtp's own upstream CMakeLists.txt sets this (add_definitions(-DHAVE_CONFIG_H));
+    # every libsrtp .c file gates its own "#include config.h" behind
+    # "#ifdef HAVE_CONFIG_H" at the very top, so without this flag they never
+    # pick up crypto/include/srtp_config.h's HAVE_NETINET_IN_H/etc defines,
+    # which is what be32_to_cpu/be64_to_cpu in datatypes.h depend on.
+    -DHAVE_CONFIG_H
 )
