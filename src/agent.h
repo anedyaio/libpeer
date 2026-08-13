@@ -7,6 +7,7 @@
 #include <unistd.h>
 
 #include "base64.h"
+#include "config.h"
 #include "ice.h"
 #include "socket.h"
 #include "stun.h"
@@ -70,6 +71,43 @@ struct Agent {
   int candidate_pairs_num;
   int use_candidate;
   uint32_t transaction_id[3];
+
+  int ice_round;            /* completed passes over the pair list */
+  uint64_t ice_start_time;  /* epoch ms when checking began; 0 until the first pair is nominated */
+
+  /* Receive diagnostics, dumped when every pair fails. The distinction that
+   * matters is "the peer sent us nothing" (all zero => signalling/permission
+   * problem, look at the browser) versus "the peer sent us something we
+   * rejected" (rx_integrity_fail => credential problem, look here). */
+  uint32_t rx_total;
+  uint32_t rx_channel_data;
+  uint32_t rx_indication;
+  uint32_t rx_binding_req;
+  uint32_t rx_binding_resp;
+  uint32_t rx_integrity_fail;
+
+#if CONFIG_TURN_RELAY
+  /* TURN relay state — populated when a TURN Allocate succeeds.
+   * Used to set up ChannelBind once the relay pair is nominated. */
+  Address turn_serv_addr;       /* address of the TURN server */
+  char    turn_relay_user[128]; /* username (for re-auth) */
+  char    turn_relay_pwd[128];  /* credential / password */
+  char    turn_relay_realm[64]; /* realm from 401 challenge */
+  char    turn_relay_nonce[64]; /* nonce from 401 challenge */
+
+  /* ChannelBind state */
+  uint16_t turn_channel_num;    /* bound channel (0x4000 once set) */
+  Address  turn_channel_peer;   /* remote address the channel is bound to */
+  int      turn_channel_bound;  /* 1 after a successful ChannelBind */
+  int      turn_setup_attempts; /* bounds the blocking CreatePermission/ChannelBind retries */
+
+  /* Allocation lifetime. CreatePermission/ChannelBind get refreshed for free
+   * by ongoing ChannelData traffic (RFC 5766 §11), but the allocation itself
+   * is a separate timer that only an explicit Refresh extends — see
+   * agent_turn_maybe_refresh_allocation() in agent.c. */
+  uint64_t turn_allocation_expiry;    /* epoch ms; 0 = no allocation */
+  uint64_t turn_next_refresh_attempt; /* epoch ms; throttles retry after a failed Refresh */
+#endif
 };
 
 void agent_gather_candidate(Agent* agent, const char* urls, const char* username, const char* credential);
