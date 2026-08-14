@@ -85,6 +85,10 @@ struct Agent {
   uint32_t rx_binding_req;
   uint32_t rx_binding_resp;
   uint32_t rx_integrity_fail;
+  /* Binding responses discarded because their source address did not match the
+   * pair being probed. Some of these are expected while checks are in flight;
+   * they only indicate a problem if every pair ends up failing. */
+  uint32_t rx_wrong_source;
 
 #if CONFIG_TURN_RELAY
   /* TURN relay state — populated when a TURN Allocate succeeds.

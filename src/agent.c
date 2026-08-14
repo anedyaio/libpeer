@@ -70,6 +70,7 @@ void agent_clear_candidates(Agent* agent) {
   agent->rx_binding_req = 0;
   agent->rx_binding_resp = 0;
   agent->rx_integrity_fail = 0;
+  agent->rx_wrong_source = 0;
 #if CONFIG_TURN_RELAY
   agent->turn_channel_bound = 0;
   agent->turn_channel_num = 0;
@@ -459,7 +460,7 @@ void agent_get_local_description(Agent* agent, char* description, int length) {
  * traffic that lands while it is waiting for a TURN response. */
 static void agent_create_binding_response(Agent* agent, StunMessage* msg, Address* addr);
 void agent_process_stun_request(Agent* agent, StunMessage* stun_msg, Address* addr);
-void agent_process_stun_response(Agent* agent, StunMessage* stun_msg);
+void agent_process_stun_response(Agent* agent, StunMessage* stun_msg, const Address* src);
 static int agent_turn_send_channel_data(Agent* agent, const uint8_t* buf, int len);
 static int agent_turn_handle_channel_data(Agent* agent, uint8_t* buf, int len);
 
@@ -503,7 +504,9 @@ static int agent_turn_handle_relayed_stun(Agent* agent, uint8_t* buf, int len) {
       }
       break;
     case STUN_CLASS_RESPONSE:
-      agent_process_stun_response(agent, &stun_msg);
+      /* Relayed: the datagram's source is the TURN server, so the peer address
+       * the symmetry check needs is the one bound to the channel. */
+      agent_process_stun_response(agent, &stun_msg, &agent->turn_channel_peer);
       break;
     default:
       break;
@@ -633,7 +636,7 @@ static int agent_turn_await(Agent* agent, const StunMessage* req, StunMethod met
         agent_process_stun_request(agent, resp, &from);
         break;
       case STUN_CLASS_RESPONSE:
-        agent_process_stun_response(agent, resp);
+        agent_process_stun_response(agent, resp, &from);
         break;
       default:
         break;
@@ -907,7 +910,7 @@ void agent_process_stun_request(Agent* agent, StunMessage* stun_msg, Address* ad
   }
 }
 
-void agent_process_stun_response(Agent* agent, StunMessage* stun_msg) {
+void agent_process_stun_response(Agent* agent, StunMessage* stun_msg, const Address* src) {
   switch (stun_msg->stunmethod) {
     case STUN_METHOD_BINDING:
       /* nominated_pair is NULL until the first pair is selected. A stray
@@ -915,13 +918,41 @@ void agent_process_stun_response(Agent* agent, StunMessage* stun_msg) {
        * the srflx probe is still in flight while TURN Allocate runs against the
        * same address — and dereferencing it here crashed the device. */
       agent->rx_binding_resp++;
-      if (agent->nominated_pair != NULL &&
-          stun_msg_is_valid(stun_msg->buf, stun_msg->size, agent->remote_upwd) == 0) {
-        agent->nominated_pair->state = ICE_CANDIDATE_STATE_SUCCEEDED;
-      } else if (agent->nominated_pair != NULL) {
+      if (agent->nominated_pair == NULL) {
+        break;
+      }
+
+      if (stun_msg_is_valid(stun_msg->buf, stun_msg->size, agent->remote_upwd) != 0) {
         agent->rx_integrity_fail++;
         LOGW("ICE: Binding response failed MESSAGE-INTEGRITY against remote_upwd");
+        break;
       }
+
+      /* The response must come back from the address the request was sent to.
+       * RFC 8445 7.2.5.2.1 requires a non-symmetric response to fail the check
+       * rather than complete it.
+       *
+       * Without this, ANY valid Binding response completed whichever pair
+       * happened to be nominated at the time. ICE credentials are per-session,
+       * not per-candidate, so MESSAGE-INTEGRITY passes for a response arriving
+       * over any path — the browser probes from all of its candidates at once,
+       * and one of those replies would mark an entirely different, unreachable
+       * pair SUCCEEDED. ICE then reported "connected" on a path that had never
+       * carried a packet, and the DTLS handshake sent over it timed out with no
+       * indication of why (mbedtls_ssl_handshake returning SSL_TIMEOUT, then
+       * SSL_CONN_EOF on every retry). */
+      if (src != NULL && addr_equal(src, &agent->nominated_pair->remote->addr) == 0) {
+        char got[ADDRSTRLEN];
+        char want[ADDRSTRLEN];
+        addr_to_string(src, got, sizeof(got));
+        addr_to_string(&agent->nominated_pair->remote->addr, want, sizeof(want));
+        agent->rx_wrong_source++;
+        LOGW("ICE: Binding response from %s:%d but nominated pair is %s:%d — ignoring",
+             got, src->port, want, agent->nominated_pair->remote->addr.port);
+        break;
+      }
+
+      agent->nominated_pair->state = ICE_CANDIDATE_STATE_SUCCEEDED;
       break;
     default:
       break;
@@ -997,7 +1028,7 @@ int agent_recv(Agent* agent, uint8_t* buf, int len) {
           agent_process_stun_request(agent, &stun_msg, &addr);
           break;
         case STUN_CLASS_RESPONSE:
-          agent_process_stun_response(agent, &stun_msg);
+          agent_process_stun_response(agent, &stun_msg, &addr);
           break;
         case STUN_CLASS_ERROR:
           break;
