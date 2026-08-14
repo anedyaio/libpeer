@@ -237,12 +237,27 @@ static int peer_connection_dtls_srtp_recv(void* ctx, unsigned char* buf, size_t 
     ret = agent_recv(&pc->agent, buf, len);
 
     if (ret > 0) {
-      break;
+      return ret;
     }
 
     recv_max++;
   }
-  return ret;
+
+  /* Nothing arrived within the poll window. This MUST report "no data yet"
+   * rather than the raw agent_recv() result.
+   *
+   * agent_recv() returns 0 when select() times out, and a BIO callback
+   * returning 0 tells mbedTLS the connection was closed by the peer: the
+   * handshake then fails outright with MBEDTLS_ERR_SSL_CONN_EOF (-0x7280)
+   * instead of retransmitting. A DTLS ClientHello that simply takes longer
+   * than the poll window to be answered — a browser still finishing its own
+   * ICE, or any path slower than a LAN — killed the connection permanently,
+   * and every subsequent retry died the same way at the same interval.
+   *
+   * WANT_READ is what the caller is written for: dtls_srtp_do_handshake()
+   * loops on it with a short yield, and mbedTLS's own retransmission timer
+   * decides when to resend and when to give up. */
+  return MBEDTLS_ERR_SSL_WANT_READ;
 }
 
 static int peer_connection_dtls_srtp_send(void* ctx, const uint8_t* buf, size_t len) {
