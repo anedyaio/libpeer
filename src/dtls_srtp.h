@@ -37,9 +37,25 @@ typedef enum DtlsSrtpState {
 
 } DtlsSrtpState;
 
+/* DTLS retransmission timer state.
+ *
+ * mbedTLS ships mbedtls_timing_set_delay/get_delay, but the SDK's timing_alt.c
+ * implements them on gettimeofday(), for which this platform has no newlib
+ * syscall stub: the call fails and leaves its struct timeval untouched, so
+ * elapsed time is computed from uninitialized stack memory. The result is
+ * arbitrary and frequently "already expired", which aborts a DTLS handshake
+ * within milliseconds of starting it. Driven from ports_get_epoch_time()
+ * (lwIP's sys_now) instead, which is monotonic and known good. */
+typedef struct DtlsTimer {
+  uint32_t start_ms;
+  uint32_t int_ms;
+  uint32_t fin_ms;
+} DtlsTimer;
+
 typedef struct DtlsSrtp {
   // MbedTLS
   mbedtls_ssl_context ssl;
+  DtlsTimer timer;
   mbedtls_ssl_config conf;
   mbedtls_ssl_cookie_ctx cookie_ctx;
   mbedtls_x509_crt cert;

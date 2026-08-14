@@ -399,12 +399,49 @@ static void dtls_srtp_key_derivation_cb(void* context,
 #endif
 }
 
+/* DTLS retransmission timer, replacing mbedtls_timing_set_delay/get_delay.
+ * See DtlsTimer in dtls_srtp.h for why the SDK's implementation cannot be used.
+ * Semantics are mbedTLS's: -1 no delay armed, 0 pending, 1 intermediate delay
+ * passed, 2 final delay passed. */
+static void dtls_timer_set_delay(void* data, uint32_t int_ms, uint32_t fin_ms) {
+  DtlsTimer* timer = (DtlsTimer*)data;
+
+  timer->int_ms = int_ms;
+  timer->fin_ms = fin_ms;
+
+  if (fin_ms != 0) {
+    timer->start_ms = ports_get_epoch_time();
+  }
+}
+
+static int dtls_timer_get_delay(void* data) {
+  DtlsTimer* timer = (DtlsTimer*)data;
+  uint32_t elapsed_ms;
+
+  if (timer->fin_ms == 0) {
+    return -1;
+  }
+
+  /* Unsigned subtraction, so a sys_now() wrap at ~49.7 days still yields the
+   * correct interval rather than an enormous one. */
+  elapsed_ms = ports_get_epoch_time() - timer->start_ms;
+
+  if (elapsed_ms >= timer->fin_ms) {
+    return 2;
+  }
+  if (elapsed_ms >= timer->int_ms) {
+    return 1;
+  }
+  return 0;
+}
+
 static int dtls_srtp_do_handshake(DtlsSrtp* dtls_srtp) {
   int ret;
 
-  static mbedtls_timing_delay_context timer;
+  memset(&dtls_srtp->timer, 0, sizeof(dtls_srtp->timer));
 
-  mbedtls_ssl_set_timer_cb(&dtls_srtp->ssl, &timer, mbedtls_timing_set_delay, mbedtls_timing_get_delay);
+  mbedtls_ssl_set_timer_cb(&dtls_srtp->ssl, &dtls_srtp->timer,
+                           dtls_timer_set_delay, dtls_timer_get_delay);
 
 #if CONFIG_MBEDTLS_2_X
   mbedtls_ssl_conf_export_keys_ext_cb(&dtls_srtp->conf, dtls_srtp_key_derivation_cb, dtls_srtp);
